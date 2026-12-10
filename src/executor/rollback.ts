@@ -67,6 +67,44 @@ export interface RollbackDeps {
   port: LandPort;
   journal: Journal;
   envKey: string;
+  /**
+   * The human explicitly accepted restoring over a flag state that cannot be verified (an orphan `apply_started`: the apply never
+   * finished, so there is no recorded after-state to compare with). Only `runRollback` sets it, after a typed confirmation. It is the
+   * exact state the human was shown: if the flag changed again before the write, the acceptance does not cover it and the rollback refuses.
+   */
+  acceptUnverified?: FlagState;
+}
+
+/** What the current flag state means for a rollback. */
+export type RollbackCheck =
+  | { status: "ok" }
+  | { status: "drift"; message: string }
+  | { status: "unverified"; message: string }
+  | { status: "nothing_to_restore"; message: string };
+
+/**
+ * The drift check, shared by the pre-approval display and `executeRollback`. A finished apply must still be in the state it left;
+ * anything else is drift (refuse). An orphan `apply_started` has no recorded after-state: a flag already equal to the before-state
+ * has nothing to restore, anything else cannot be told apart from a hand edit and needs explicit confirmation.
+ */
+export function checkRollbackState(target: RollbackTarget, current: FlagState): RollbackCheck {
+  if (target.expectedNow) {
+    if (sameFlagState(current, target.expectedNow)) return { status: "ok" };
+    return {
+      status: "drift",
+      message: `Flag ${target.flag} changed after the apply (someone edited it). Expected ${JSON.stringify(target.expectedNow)}, found ${JSON.stringify(current)}. Refusing to overwrite it.`,
+    };
+  }
+  if (sameFlagState(current, target.before)) {
+    return {
+      status: "nothing_to_restore",
+      message: `Flag ${target.flag} is already in the recorded before-state (the apply never finished and left no change, or it was restored). Nothing to roll back.`,
+    };
+  }
+  return {
+    status: "unverified",
+    message: `The apply of plan ${target.planId} never finished (no apply_done), so Lander cannot tell whether flag ${target.flag} was changed by it or edited by hand. Found ${JSON.stringify(current)}; a rollback would overwrite it with ${JSON.stringify(target.before)}.`,
+  };
 }
 
 export interface RollbackResult {
@@ -97,10 +135,15 @@ export async function executeRollback(target: RollbackTarget, approval: Approval
   if (isEmptyFlagState(target.before)) throw new RollbackRefused("The recorded before-state is empty; there is nothing to restore.");
 
   const current = await port.readFlagState(envKey, target.flag);
-  if (target.expectedNow && !sameFlagState(current.state, target.expectedNow)) {
-    throw new RollbackRefused(
-      `Flag ${target.flag} changed after the apply (someone edited it). Expected ${JSON.stringify(target.expectedNow)}, found ${JSON.stringify(current.state)}. Refusing to overwrite it.`,
-    );
+  const check = checkRollbackState(target, current.state);
+  if (check.status === "drift" || check.status === "nothing_to_restore") throw new RollbackRefused(check.message);
+  if (check.status === "unverified") {
+    if (!deps.acceptUnverified) throw new RollbackRefused(`${check.message} Refusing without an explicit confirmation.`);
+    if (!sameFlagState(current.state, deps.acceptUnverified)) {
+      throw new RollbackRefused(
+        `Flag ${target.flag} changed again after you confirmed (confirmed ${JSON.stringify(deps.acceptUnverified)}, found ${JSON.stringify(current.state)}). Refusing to overwrite it.`,
+      );
+    }
   }
   const started = journal.append("rollback_started", target.planId, {
     targetId: target.started.id,
@@ -111,6 +154,7 @@ export async function executeRollback(target: RollbackTarget, approval: Approval
     typed: approval.typed,
     before: current.state,
     restoreTo: target.before,
+    ...(check.status === "unverified" ? { unverifiedAccepted: true } : {}),
   });
   try {
     await port.restoreFlagState(envKey, target.flag, target.before);

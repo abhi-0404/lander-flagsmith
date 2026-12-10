@@ -55,6 +55,34 @@ cannot be trusted. `search_ranking` wins its primary metric while hurting a guar
 
 Exit codes: 0 success, 2 refused by the verdict or a safety gate, 3 the code stage stopped before Flagsmith was touched.
 
+## How it works
+
+```
+  Flagsmith                         Lander                                         Your app repo
+  ─────────                         ──────                                         ─────────────
+  experiments, results,  ──read──>  1. verdict engine (plain code, SRM, guardrails)
+  exposures (Admin API)                 │ refuse unless SHIP
+                                        v
+  flag state (CLI)       ──read──>  2. plan: experiment step + flag before-state
+                                       + exact code edits, hashed (SHA-256)
+                                        │
+                                        v
+                                    3. human types the hash prefix (real terminal only)
+                                        │
+                                        v
+                                    4. re-check plan hash, expiry, verdict, flag  ──>  branch, edits, tests,
+                                        │                                            push, draft PR
+                                        v
+  experiment completed,  <──write── 5. complete the experiment (irreversible, last)
+  winner rolled out                     │
+                                        v
+                                    journal (hash chain) ── rollback restores the flag
+```
+
+The model sits outside this path. With `--explain`, Claude rewrites the finished brief in plain words; it has no
+tools and nothing it writes is in the plan. A tour of the code in reading order is in
+[docs/WALKTHROUGH.md](docs/WALKTHROUGH.md).
+
 ## How the verdict is decided
 
 Code decides; the model never does. The rules in [docs/verdict-rules.md](docs/verdict-rules.md) run in a fixed order
@@ -165,7 +193,7 @@ the shell (for example `LANDER_ENV_FILE=.env.local-stack`).
 
 ## Tested against
 
-- 201 unit and integration tests (`pnpm test`): the verdict engine, SRM, plan hashing and approval, apply and rollback
+- 222 unit and integration tests (`pnpm test`): the verdict engine, SRM, plan hashing and approval, apply and rollback
   against a fake Flagsmith, the codemod, and the full code stage against throwaway git repos.
 - A live end-to-end run against a self-hosted Flagsmith 2.295.2 with 8,131 simulated exposures: `scan` refused the SRM
   experiment, `land` completed the winning experiment and Flagsmith rolled the winner out to 100%, `rollback` restored

@@ -56,12 +56,128 @@ export const sha256 = (text: string): string => createHash("sha256").update(text
 const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Tiny scanner helpers (brace matching that skips strings and comments)
+// Tiny scanner helpers (brace matching that skips strings, templates, regex literals and comments)
 
-/** If a string literal or comment starts at i, the index after it; otherwise i. A quote with no closing quote on its line is plain text. */
+/** Words after which a `/` starts a regex literal rather than a division. */
+const REGEX_KEYWORDS = new Set(["return", "typeof", "case", "void", "delete", "in", "of", "instanceof", "new", "throw", "else", "do", "yield", "await"]);
+const IDENT_CHAR = /[A-Za-z0-9_$]/;
+/** Keywords a string literal may follow with no space (`return'a'`, `case'a':`, `from'x'`): a quote glued to one still opens a string. */
+const STRING_KEYWORDS = new Set([...REGEX_KEYWORDS, "from", "import"]);
+
+/** The identifier-like word that ends right before index i (empty when none). */
+function wordBefore(t: string, i: number): string {
+  let s = i;
+  while (s > 0 && IDENT_CHAR.test(t[s - 1] as string)) s--;
+  return t.slice(s, i);
+}
+
+/** Start of a trailing `//` comment on a line of text (strings skipped on a best-effort basis), or -1. */
+function lineCommentStart(line: string): number {
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i] as string;
+    if (c === '"' || c === "'" || c === "`") {
+      let k = i + 1;
+      while (k < line.length && line[k] !== c) k += line[k] === "\\" ? 2 : 1;
+      if (k < line.length) i = k;
+    } else if (c === "/" && line[i + 1] === "/") return i;
+  }
+  return -1;
+}
+
+/**
+ * Does the `/` at i start a regex literal? The standard heuristic: it does unless the previous significant token (comments and
+ * whitespace skipped) is an identifier, number, `)` or `]`, which makes it a division. A keyword such as `return`, `typeof` or
+ * `case` counts as an operator. Also not a regex: a `/` after `<` or before `>` (JSX closing and self-closing tags).
+ */
+function startsRegex(t: string, i: number): boolean {
+  if (t[i + 1] === ">") return false;
+  let k = i - 1;
+  for (;;) {
+    while (k >= 0 && /\s/.test(t[k] as string)) k--;
+    if (k < 0) return true;
+    if (t[k] === "/" && t[k - 1] === "*") {
+      const open = t.lastIndexOf("/*", k - 2);
+      if (open < 0) return true;
+      k = open - 1;
+      continue;
+    }
+    const ls = t.lastIndexOf("\n", k) + 1;
+    const lc = lineCommentStart(t.slice(ls, k + 1));
+    if (lc >= 0) {
+      k = ls + lc - 1;
+      continue;
+    }
+    break;
+  }
+  const c = t[k] as string;
+  if (c === ")" || c === "]" || c === "<") return false;
+  if (IDENT_CHAR.test(c)) {
+    let s = k;
+    while (s > 0 && IDENT_CHAR.test(t[s - 1] as string)) s--;
+    if (t[s - 1] === ".") return false;
+    return REGEX_KEYWORDS.has(t.slice(s, k + 1));
+  }
+  return true;
+}
+
+/** If a regex literal starts at i, the index after it (flags included); otherwise i. A regex never spans lines. */
+function skipRegex(t: string, i: number): number {
+  if (!startsRegex(t, i)) return i;
+  let inClass = false;
+  let k = i + 1;
+  for (; k < t.length; k++) {
+    const c = t[k] as string;
+    if (c === "\n") return i;
+    if (c === "\\") k++;
+    else if (c === "[") inClass = true;
+    else if (c === "]") inClass = false;
+    else if (c === "/" && !inClass) break;
+  }
+  if (k >= t.length) return i;
+  let e = k + 1;
+  while (e < t.length && /[a-z]/.test(t[e] as string)) e++;
+  // Real regex literals are followed by `.`, `,`, `)`, `;`, a comment and the like. `</b>`-style JSX text is not.
+  let n = e;
+  while (t[n] === " " || t[n] === "\t") n++;
+  const comment = t[n] === "/" && (t[n + 1] === "/" || t[n + 1] === "*");
+  if (n < t.length && !comment && !/[\r\n.,;:)\]}?&|=!^]/.test(t[n] as string)) return i;
+  return e;
+}
+
+/** If a template literal starts at i, the index after it, with `${ }` expressions scanned as code; otherwise i. */
+function skipTemplate(t: string, i: number): number {
+  for (let k = i + 1; k < t.length; k++) {
+    const c = t[k] as string;
+    if (c === "\\") k++;
+    else if (c === "`") return k + 1;
+    else if (c === "$" && t[k + 1] === "{") {
+      let depth = 0;
+      let m = k + 1;
+      for (; m < t.length; m++) {
+        const j = skipNonCode(t, m);
+        if (j !== m) {
+          m = j - 1;
+          continue;
+        }
+        if (t[m] === "{") depth++;
+        else if (t[m] === "}" && --depth === 0) break;
+      }
+      if (m >= t.length) return i;
+      k = m;
+    }
+  }
+  return i;
+}
+
+/**
+ * If a string literal, template literal, regex literal or comment starts at i, the index after it; otherwise i. A quote with no
+ * closing quote on its line is plain text, and so is a quote glued to the end of a word (`don't` in JSX text) unless the word is a
+ * keyword such as `return`, `case` or `from`.
+ */
 function skipNonCode(t: string, i: number): number {
   const c = t[i];
   if (c === '"' || c === "'") {
+    if (i > 0 && IDENT_CHAR.test(t[i - 1] as string) && !STRING_KEYWORDS.has(wordBefore(t, i))) return i;
     for (let k = i + 1; k < t.length; k++) {
       if (t[k] === "\\") k++;
       else if (t[k] === c) return k + 1;
@@ -69,13 +185,7 @@ function skipNonCode(t: string, i: number): number {
     }
     return i;
   }
-  if (c === "`") {
-    for (let k = i + 1; k < t.length; k++) {
-      if (t[k] === "\\") k++;
-      else if (t[k] === "`") return k + 1;
-    }
-    return i;
-  }
+  if (c === "`") return skipTemplate(t, i);
   if (c === "/" && t[i + 1] === "/") {
     const e = t.indexOf("\n", i);
     return e < 0 ? t.length : e;
@@ -84,6 +194,7 @@ function skipNonCode(t: string, i: number): number {
     const e = t.indexOf("*/", i + 2);
     return e < 0 ? t.length : e + 2;
   }
+  if (c === "/") return skipRegex(t, i);
   return i;
 }
 
@@ -91,7 +202,7 @@ const OPEN = "{([";
 const CLOSE = "})]";
 
 /** Index of the bracket that closes the one at `open`, or -1. */
-function matchClose(t: string, open: number): number {
+export function matchClose(t: string, open: number): number {
   let depth = 0;
   for (let i = open; i < t.length; i++) {
     const j = skipNonCode(t, i);
@@ -204,7 +315,7 @@ function dedent(body: string, baseIndent: string): string {
  * nested in an inner `if` does not count: `if (x) { return A; } log();` falls through, and deleting what follows it would
  * change behaviour. Statement boundaries are a `;` or a `}` closing back to depth 0 at the end of a line; strings and comments are skipped.
  */
-function endsInReturn(body: string): boolean {
+export function endsInReturn(body: string): boolean {
   const lead = (s: string): string => s.replace(/^(?:\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+/, "").trim();
   let depth = 0;
   let start = 0;

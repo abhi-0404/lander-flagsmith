@@ -1,16 +1,16 @@
-import { applyPlan, type ApplyResult, type CodeStageDeps } from "./executor/apply.js";
+import { applyPlan, redactKey, type ApplyResult, type CodeStageDeps } from "./executor/apply.js";
 import type { Runner } from "./executor/runner.js";
 import type { CodeEditProvider } from "./repo/edits.js";
 import { Journal, type JournalEntry } from "./executor/journal.js";
-import { executeRollback, findRollbackTarget, type RollbackResult, type RollbackTarget } from "./executor/rollback.js";
+import { checkRollbackState, executeRollback, findRollbackTarget, RollbackRefused, type RollbackCheck, type RollbackResult, type RollbackTarget } from "./executor/rollback.js";
 import { explainBrief, type ExplainResult, type MessagesLike } from "./agent/explain.js";
 import type { LanderConfig } from "./config.js";
 import type { LandPort } from "./flagsmith/landPort.js";
-import { approve, type ApprovalIO } from "./plan/approve.js";
+import { approve, ApprovalRefused, type ApprovalIO } from "./plan/approve.js";
 import { buildLandPlan, type Clock } from "./plan/builder.js";
 import { renderPlan, fmtFlagState } from "./plan/render.js";
 import { assertPlanFresh, PlanStore } from "./plan/store.js";
-import type { LandPlan } from "./plan/types.js";
+import type { FlagState, LandPlan } from "./plan/types.js";
 import type { VerdictConfig } from "./verdict/engine.js";
 
 /** Orchestration for `lander land`, `lander apply` and `lander rollback`. The CLI wires real I/O; tests wire fakes. */
@@ -148,7 +148,7 @@ export function describeRollback(t: RollbackTarget): string[] {
   return [
     `Rollback of plan ${t.planId}: flag ${t.flag} in ${t.environment.name}${t.environment.protected ? " (PROTECTED)" : ""}`,
     `  restore to: ${fmtFlagState(t.before)}`,
-    `  expected now: ${t.expectedNow ? fmtFlagState(t.expectedNow) : "(apply did not finish; no drift check)"}`,
+    `  expected now: ${t.expectedNow ? fmtFlagState(t.expectedNow) : "(apply did not finish: no recorded after-state, so the state cannot be verified)"}`,
     "  The experiment stays completed: Flagsmith cannot reopen it.",
   ];
 }
@@ -162,16 +162,41 @@ export async function runRollback(
   const entries: JournalEntry[] = ctx.journal.readAll();
   const target = findRollbackTarget(entries, ref);
   for (const line of describeRollback(target)) ctx.log(line);
+
+  // Show the live state and run the drift check BEFORE the approval prompt, so the human approves what is really there.
+  if (!opts.dryRun && ctx.port.mode !== "live") throw new RollbackRefused("fixtures mode can never roll back (dry-run only)");
+  let envKey = "";
+  let check: RollbackCheck | null = null;
+  let seen: FlagState | null = null;
+  try {
+    envKey = ctx.resolveKey(target.environment.name);
+    const now = await ctx.port.readFlagState(envKey, target.flag);
+    ctx.log(`  current now: ${fmtFlagState(now.state)}`);
+    seen = now.state;
+    check = checkRollbackState(target, now.state);
+  } catch (err) {
+    if (!opts.dryRun) throw err;
+    ctx.log(`  current now: (could not read: ${redactKey(err, envKey)})`);
+  }
+  if (check && check.status !== "ok") ctx.log(`  ${check.status === "unverified" ? "WARNING" : "REFUSED"}: ${check.message}`);
   if (opts.dryRun) {
+    if (check?.status === "unverified") ctx.log(`  A real rollback would also ask you to type the flag name (${target.flag}) to confirm.`);
     ctx.log("Dry run: nothing was written.");
     return { target };
   }
+  if (check && (check.status === "drift" || check.status === "nothing_to_restore")) throw new RollbackRefused(check.message);
   const approval = await approve({ environment: { name: target.environment.name, protected: target.environment.protected } }, target.started.hash, ctx.io, {
     action: "rollback",
     codeSource: `from the journal record of the apply being undone (${target.started.id}), not the plan id`,
     now: ctx.clock.now,
   });
-  const result = await executeRollback(target, approval, { port: ctx.port, journal: ctx.journal, envKey: ctx.resolveKey(target.environment.name) });
+  let acceptUnverified: FlagState | undefined;
+  if (check?.status === "unverified" && seen) {
+    const typed = (await ctx.io.ask(`Restoring over an unverified state. Type the flag name (${target.flag}) to confirm, or anything else to cancel: `)).trim();
+    if (typed !== target.flag) throw new ApprovalRefused("Not confirmed: the flag name does not match. Nothing was written.");
+    acceptUnverified = seen;
+  }
+  const result = await executeRollback(target, approval, { port: ctx.port, journal: ctx.journal, envKey, ...(acceptUnverified ? { acceptUnverified } : {}) });
   ctx.log(`${result.note} Journal id ${result.journalId}.`);
   ctx.log(`Flag ${target.flag}: before ${fmtFlagState(result.before)} | after ${fmtFlagState(result.after)}`);
   return { target, result };

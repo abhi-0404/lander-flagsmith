@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { planHash } from "../src/plan/hash.js";
 import { diffLines, unifiedDiff } from "../src/repo/diff.js";
-import { codemodEdits, CodemodError, computeCodeEdits, discoverAliases, EditMismatch, verifyEdits, writeChanges } from "../src/repo/edits.js";
+import { codemodEdits, CodemodError, computeCodeEdits, discoverAliases, EditMismatch, endsInReturn, matchClose, verifyEdits, writeChanges } from "../src/repo/edits.js";
 import { assertSafeRelPath, FsGuardError, redactSecrets, resolveInRepo } from "../src/repo/fsGuard.js";
 import { residueCheck } from "../src/repo/search.js";
 import { copyShop, SHOP_PRESENT } from "./gitRepo.js";
@@ -223,5 +223,113 @@ describe("codemod refusals (fail closed)", () => {
     });
     // other.ts mentions the flag through the constant and is not a pattern: refused, so the constant is never half removed
     expect(() => computeCodeEdits(ctx(dir, "b"))).toThrow(CodemodError);
+  });
+});
+
+/** Index of the bracket closing the first `{` in `text` (or -1). */
+const closeOfFirstBrace = (text: string): number => matchClose(text, text.indexOf("{"));
+
+describe("brace matching understands regex literals, templates and strings", () => {
+  it("regex with braces does not unbalance the block", () => {
+    for (const re of ["/\\{/", "/}/", "/\\}/g", "/{2,3}/", "/[{}]/"]) {
+      const text = `{ const r = ${re}; }`;
+      expect(closeOfFirstBrace(text), re).toBe(text.length - 1);
+    }
+    const text = "{ a(/\\{/.test(x)); b(/}/); }";
+    expect(closeOfFirstBrace(text)).toBe(text.length - 1);
+  });
+  it("a `/` inside a character class does not end the regex", () => {
+    for (const re of ["/[/]{/", "/[^/}]+\\//", "/[\\]/{]/i", "/a[/]b{/gu"]) {
+      const text = `{ const r = ${re}; }`;
+      expect(closeOfFirstBrace(text), re).toBe(text.length - 1);
+    }
+  });
+  it("division is not a regex: a / b / c, after identifiers, numbers, ) and ]", () => {
+    for (const expr of ["a / b / c", "(a + 1) / (b) / 2", "xs[0] / xs[1] / 3", "10 / 2 / 5", "a /b/ c"]) {
+      // if the second `/` were taken as a regex the `}` after it would be swallowed
+      const text = `{ const r = ${expr}; } }`;
+      expect(closeOfFirstBrace(text), expr).toBe(text.indexOf("}"));
+    }
+    // a regex-looking pair with a brace between two divisions must not hide the brace
+    const text = "{ x = a / {b: 1}.b / c; }";
+    expect(closeOfFirstBrace(text)).toBe(text.length - 1);
+  });
+  it("a regex after return, typeof, case, ( , = and : is a regex", () => {
+    for (const [lead, tail] of [["return ", ""], ["typeof ", ""], ["case ", ""], ["foo(", ")"], ["x = ", ""], ["k = { a: ", " }"], ["a || ", ""], ["[", "]"], ["x ? y : ", ""]]) {
+      const text = `{ ${lead}/\\{/${tail} ; }`;
+      expect(closeOfFirstBrace(text), lead).toBe(text.length - 1);
+    }
+    const ret = "{\n  return /}/.test(s);\n}";
+    expect(closeOfFirstBrace(ret)).toBe(ret.length - 1);
+    const paren = "{ if (/\\{/.test(s)) { go(); } }";
+    expect(closeOfFirstBrace(paren)).toBe(paren.length - 1);
+  });
+  it("a regex after a comment is still a regex", () => {
+    const block = "{ x = /* note */ /\\{/; }";
+    expect(closeOfFirstBrace(block)).toBe(block.length - 1);
+    const line = "{ x = // note\n /\\{/; }";
+    expect(closeOfFirstBrace(line)).toBe(line.length - 1);
+  });
+  it("still skips strings, template literals with nested ${}, comments and JSX text", () => {
+    const cases = [
+      "{ a = '}'; b = \"{\"; }",
+      "{ a = `}${f(`{${g}`)}{`; }",
+      "{ a = `x ${ {a: 1}.a } }`; }",
+      "{ a = `${x ? `}` : '{'}`; }",
+      "{ // }\n b(); /* { */ }",
+      "{ return <p>Don't {x} / {y} it's</p>; }",
+      "{ return <a href=\"x\" />; }",
+      "{ return <p>{a}</p> }",
+      "{ return <div>{count}/{total}</div>; }",
+    ];
+    for (const text of cases) expect(closeOfFirstBrace(text), text).toBe(text.length - 1);
+  });
+  it("an unterminated regex-looking slash on a line is plain text", () => {
+    const text = "{ return <p>half / {x}</p>; }";
+    expect(closeOfFirstBrace(text)).toBe(text.length - 1);
+  });
+  it("a quote glued to a keyword still opens a string; a regex followed by a comment is still a regex", () => {
+    for (const text of ["{ return'}'; }", "{ switch (a) { case'}': break; } }", "{ x = typeof'{'; }", "{ return <p>Don't {x}</p>; }"]) {
+      expect(closeOfFirstBrace(text), text).toBe(text.length - 1);
+    }
+    for (const text of ["{ const r = /}/ // a brace\n}", "{ const r = /{/ /* a brace */\n}"]) {
+      expect(closeOfFirstBrace(text), text).toBe(text.length - 1);
+    }
+  });
+  it("endsInReturn sees past regex literals", () => {
+    expect(endsInReturn("\n  const r = /\\{/;\n  return r;\n")).toBe(true);
+    expect(endsInReturn("\n  return 1;\n  const r = /}/;\n")).toBe(false);
+    expect(endsInReturn("\n  const q = a / b / c;\n  return q;\n")).toBe(true);
+  });
+
+  it("codemod: a regex with an unbalanced brace in the kept branch applies cleanly", () => {
+    const dir = mini({
+      "src/flagKeys.ts": KEYS,
+      "src/C.tsx": comp('  if (v === "b") {\n    const re = /\\{/;\n    const slash = /[/}]/;\n    return re.test("x") ? 1 : 3;\n  }\n  return 2;'),
+    });
+    writeChanges(dir, verifyEdits(dir, computeCodeEdits(ctx(dir, "b"))));
+    const out = read(dir, "src/C.tsx");
+    expect(out).toContain("const re = /\\{/;");
+    expect(out).toContain("const slash = /[/}]/;");
+    expect(out).not.toContain("return 2;");
+    expect(out).not.toContain("useVariant");
+  });
+  it("codemod: a regex with a brace in the deleted branch is deleted whole, and the tail is kept", () => {
+    const dir = mini({
+      "src/flagKeys.ts": KEYS,
+      "src/C.tsx": comp('  if (v === "b") {\n    const re = /}/;\n    return re.test("x") ? 1 : 3;\n  }\n  return 2;'),
+    });
+    writeChanges(dir, verifyEdits(dir, computeCodeEdits(ctx(dir, null))));
+    const out = read(dir, "src/C.tsx");
+    expect(out).toContain("return 2;");
+    expect(out).not.toMatch(/\/}\/|useVariant/);
+  });
+  it("codemod: a regex in the code after the branch (a division there too) does not confuse the function end", () => {
+    const dir = mini({
+      "src/flagKeys.ts": KEYS,
+      "src/C.tsx": comp('  if (v === "b") {\n    return 1;\n  }\n  const half = total / 2 / 1;\n  return /\\{/.test(String(half)) ? 2 : 4;'),
+    });
+    writeChanges(dir, verifyEdits(dir, computeCodeEdits(ctx(dir, "b"))));
+    expect(read(dir, "src/C.tsx")).toContain("  return 1;\n}\n");
   });
 });

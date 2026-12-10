@@ -416,6 +416,164 @@ describe("rollback", () => {
   });
 });
 
+describe("rollback: current state shown and drift checked before approval", () => {
+  const prefixOf = (h: ReturnType<typeof harness>, ref: string): string => approvalPrefix(findRollbackTarget(h.journal.readAll(), ref).started.hash);
+
+  /** An apply that wrote to Flagsmith but never reached apply_done (the read-back failed): journal ends at apply_failed. */
+  async function orphanAfterWrite() {
+    const h = harness();
+    const { id, approval } = await planAndApprove(h);
+    const origRead = h.port.readFlagState.bind(h.port);
+    let calls = 0;
+    h.port.readFlagState = async () => {
+      calls += 1;
+      if (calls > 1) throw new Error("read failed");
+      return origRead();
+    };
+    await expect(apply(h, id, approval)).rejects.toThrow(/read failed/);
+    h.port.readFlagState = origRead;
+    expect(h.journal.readAll().some((e) => e.type === "apply_done")).toBe(false);
+    return { h, id };
+  }
+  /** An apply whose write failed outright: the flag is untouched. */
+  async function orphanNoWrite() {
+    const h = harness();
+    const { id, approval } = await planAndApprove(h);
+    h.port.failComplete = true;
+    await expect(apply(h, id, approval)).rejects.toThrow(/boom/);
+    return { h, id };
+  }
+  /** ttyIO that remembers how many lines had been printed when each question was asked. */
+  function watchedIO(h: ReturnType<typeof harness>, answers: string[]) {
+    const io = ttyIO(answers);
+    const ask = io.ask.bind(io);
+    const linesAtAsk: number[] = [];
+    io.ask = async (q) => {
+      linesAtAsk.push(h.lines.length);
+      return ask(q);
+    };
+    return { io, linesAtAsk };
+  }
+
+  it("orphan apply_started: shows the current state before the prompt, then needs the flag name typed", async () => {
+    const { h, id } = await orphanAfterWrite();
+    expect(h.port.flag.value).toBe("b");
+    const { io, linesAtAsk } = watchedIO(h, [prefixOf(h, id.slice(0, 8)), "flag_x"]);
+    const out = await runRollback(id.slice(0, 8), { dryRun: false }, { ...h.ctx, io, resolveKey: () => h.ctx.envKey });
+    expect(out.result?.restored).toBe(true);
+    expect(h.port.flag).toMatchObject({ value: "control", weights: { "1": 50 } });
+    const firstAsk = linesAtAsk[0] as number;
+    const before = h.lines.slice(0, firstAsk).join("\n");
+    expect(before).toMatch(/current now: .*b/);
+    expect(before).toMatch(/WARNING: .*never finished/);
+    expect(io.asked[1]).toContain("flag_x");
+    const started = h.journal.readAll().find((e) => e.type === "rollback_started");
+    expect(started?.data).toMatchObject({ unverifiedAccepted: true });
+    expect(h.journal.verify().ok).toBe(true);
+  });
+
+  it("orphan apply_started: a wrong confirmation writes nothing", async () => {
+    const { h, id } = await orphanAfterWrite();
+    const io = ttyIO([prefixOf(h, id), "yes"]);
+    await expect(runRollback(id, { dryRun: false }, { ...h.ctx, io, resolveKey: () => h.ctx.envKey })).rejects.toBeInstanceOf(ApprovalRefused);
+    expect(h.port.flag.value).toBe("b");
+    expect(h.port.writes).toEqual(["complete:1:variant"]);
+    expect(h.journal.readAll().some((e) => e.type === "rollback_started")).toBe(false);
+  });
+
+  it("orphan apply_started: executeRollback refuses unless the confirmation was given", async () => {
+    const { h, id } = await orphanAfterWrite();
+    const target = findRollbackTarget(h.journal.readAll(), id);
+    expect(target.expectedNow).toBeNull();
+    const approval: Approval = { planHash: target.started.hash, environment: "staging", user: "tester", at: "t", typed: { hashPrefix: approvalPrefix(target.started.hash) } };
+    const deps = { port: h.port, journal: h.journal, envKey: h.ctx.envKey };
+    await expect(executeRollback(target, approval, deps)).rejects.toThrow(/cannot tell whether.*explicit confirmation/);
+    expect(h.port.flag.value).toBe("b");
+    const seen = (await h.port.readFlagState()).state;
+    // an acceptance for a different state does not cover what is there now
+    await expect(executeRollback(target, approval, { ...deps, acceptUnverified: { ...seen, value: "something else" } })).rejects.toThrow(/changed again after you confirmed/);
+    expect(h.port.flag.value).toBe("b");
+    await expect(executeRollback(target, approval, { ...deps, acceptUnverified: seen })).resolves.toMatchObject({ restored: true });
+  });
+
+  it("orphan apply_started: a flag edited again between the confirmation and the write is refused (no TOCTOU)", async () => {
+    const { h, id } = await orphanAfterWrite();
+    const io = ttyIO([prefixOf(h, id), "flag_x"]);
+    const ask = io.ask.bind(io);
+    io.ask = async (q) => {
+      const a = await ask(q);
+      if (io.asked.length === 2) h.port.flag = { ...h.port.flag, value: "edited-meanwhile" };
+      return a;
+    };
+    await expect(runRollback(id, { dryRun: false }, { ...h.ctx, io, resolveKey: () => h.ctx.envKey })).rejects.toThrow(/changed again after you confirmed/);
+    expect(h.port.flag.value).toBe("edited-meanwhile");
+    expect(h.port.writes).toEqual(["complete:1:variant"]);
+    expect(h.journal.readAll().some((e) => e.type === "rollback_started")).toBe(false);
+  });
+
+  it("dry run: a missing key or a failed read is noted, and the environment key never reaches the log", async () => {
+    const { h, id } = await orphanAfterWrite();
+    const io = ttyIO([]);
+    await expect(runRollback(id, { dryRun: true }, { ...h.ctx, io, resolveKey: () => { throw new Error("No key for environment staging"); } })).resolves.toBeDefined();
+    expect(h.lines.join("\n")).toMatch(/could not read: No key for environment staging/);
+    h.port.readFlagState = async () => {
+      throw new Error(`flag get failed for ${h.ctx.envKey}`);
+    };
+    await expect(runRollback(id, { dryRun: true }, { ...h.ctx, io, resolveKey: () => h.ctx.envKey })).resolves.toBeDefined();
+    const text = h.lines.join("\n");
+    expect(text).toMatch(/could not read: flag get failed for \{env\}/);
+    expect(text).not.toContain(h.ctx.envKey);
+    expect(io.asked).toEqual([]);
+  });
+
+  it("orphan apply_started whose flag already equals the before-state: refused before any prompt", async () => {
+    const { h, id } = await orphanNoWrite();
+    const io = ttyIO([]);
+    await expect(runRollback(id, { dryRun: false }, { ...h.ctx, io, resolveKey: () => h.ctx.envKey })).rejects.toThrow(/already in the recorded before-state/);
+    expect(io.asked).toEqual([]);
+    expect(h.port.writes).toEqual([]);
+    expect(h.lines.join("\n")).toMatch(/current now: /);
+  });
+
+  it("dry run on an orphan shows the current state and the extra confirmation, writes and asks nothing", async () => {
+    const { h, id } = await orphanAfterWrite();
+    const io = ttyIO([]);
+    const out = await runRollback(id, { dryRun: true }, { ...h.ctx, io, resolveKey: () => h.ctx.envKey });
+    expect(out.result).toBeUndefined();
+    const text = h.lines.join("\n");
+    expect(text).toMatch(/current now: /);
+    expect(text).toMatch(/WARNING/);
+    expect(text).toMatch(/type the flag name \(flag_x\)/);
+    expect(io.asked).toEqual([]);
+    expect(h.port.flag.value).toBe("b");
+  });
+
+  it("a finished apply that was edited by hand is refused before the approval prompt, with the current state shown", async () => {
+    const h = harness();
+    const { id, approval } = await planAndApprove(h);
+    const r = await apply(h, id, approval);
+    h.port.flag = { ...h.port.flag, value: "hand-edited" };
+    const io = ttyIO([]);
+    await expect(runRollback(r.journalId, { dryRun: false }, { ...h.ctx, io, resolveKey: () => h.ctx.envKey })).rejects.toThrow(/changed after the apply/);
+    expect(io.asked).toEqual([]);
+    expect(h.lines.join("\n")).toMatch(/current now: .*hand-edited/);
+    expect(h.port.flag.value).toBe("hand-edited");
+    expect(h.port.writes).toEqual(["complete:1:variant"]);
+  });
+
+  it("a failing state read stops a real rollback before the prompt, but not a dry run", async () => {
+    const { h, id } = await orphanAfterWrite();
+    h.port.readFlagState = async () => {
+      throw new Error("read failed");
+    };
+    const io = ttyIO([]);
+    await expect(runRollback(id, { dryRun: false }, { ...h.ctx, io, resolveKey: () => h.ctx.envKey })).rejects.toThrow(/read failed/);
+    expect(io.asked).toEqual([]);
+    await expect(runRollback(id, { dryRun: true }, { ...h.ctx, io, resolveKey: () => h.ctx.envKey })).resolves.toBeDefined();
+    expect(h.lines.join("\n")).toMatch(/could not read: read failed/);
+  });
+});
+
 describe("journal hash chain (S12)", () => {
   it("detects an edited, removed or reordered line", async () => {
     const h = harness();

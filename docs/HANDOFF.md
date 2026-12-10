@@ -195,8 +195,7 @@ Fixed (tests in `test/land.test.ts`, "reviewer hardening"): one apply per plan (
 and similar refuse approval even with a TTY; `--explain` output has terminal escapes stripped; `lander apply` refuses a plan made before its
 environment became protected. 152 tests.
 
-Still open: rollback of an orphan `apply_started` (no `apply_done`) has no drift check and the current state is shown only after approval;
-`--ttl` has no upper cap; the plan hash is integrity, not a MAC (anyone who can write `.lander/` can forge a plan, which is why the plan is
+Still open: `--ttl` has no upper cap; the plan hash is integrity, not a MAC (anyone who can write `.lander/` can forge a plan, which is why the plan is
 re-rendered and the verdict and flag state are re-checked live before the write).
 
 ## Phase 3 reviewer pass (2026-11-26)
@@ -209,8 +208,7 @@ Fixed (tests in `test/codemod.test.ts` and `test/codeflow.test.ts`):
 - Base branch name validated before any git call; `retire` only passes an anchored PR URL to `gh pr view`; test guard `assertTemp` now needs
   a path separator after the temp dir (a sibling like `Temp2` no longer passes). Test that `retire` is read only. 193 tests.
 
-Still open: brace matching does not understand regex literals (a `/\{/` in a component can mis-parse; tests and the human diff are the net);
-CLI `apply` takes the repo path from the current `.env`, not the plan (file hashes still bind the edits).
+Still open: CLI `apply` takes the repo path from the current `.env`, not the plan (file hashes still bind the edits).
 
 ## Live end-to-end run against the local Track 3 stack (2026-11-26)
 
@@ -241,3 +239,64 @@ Self-hosted Flagsmith 2.295.2 from `../flagscope/stack`, keys in `.env.local-sta
   rehearse the PR step), fallback take on fixtures, optional drift-check shot.
 - Uncommitted. Still left for Track 2: rehearse the live code stage against GitHub (push + `gh pr create` never run for real),
   measure time saved, architecture diagram, record the video (Nov 29).
+- Later the same evening: `docs/WALKTHROUGH.md` (code tour and judge Q&A for the presenter) and a "How it works" diagram in the README.
+
+## Session of Nov 27 (night)
+
+Two known open items closed. No commits, no GitHub or Flagsmith contact, no new dependencies.
+
+1. Codemod brace matching now understands regex literals (`src/repo/edits.ts`: `startsRegex`, `skipRegex`, `skipTemplate`, `skipNonCode`).
+   - A `/` starts a regex unless the previous significant token (whitespace and comments skipped, also backwards over `/* */` and `//`) is an
+     identifier, number, `)` or `]`. Keywords `return typeof case void delete in of instanceof new throw else do yield await` count as operators,
+     and a word after a `.` is a property, so a division. `[...]` classes may hold `/`, escapes are honoured, flags are consumed.
+   - Guards so JSX is not misread: a `/` right after `<` or right before `>` is a tag, a regex never spans a line, and a candidate whose closing
+     `/` is not followed by `. , ; : ) ] } ? & | = ! ^`, a space-then-newline or end of text is rejected (this is what keeps `</b>` text out).
+   - Template literals now scan `${ }` as code (nested templates, braces, strings inside). A quote glued to a word (`don't` in JSX text) is plain text.
+   - `matchClose` and `endsInReturn` are exported for tests. Fail-closed behaviour is unchanged: an unbalanced result is still a `CodemodError`.
+   - Known limit: a stray `/` in JSX text after an operator-like character (for example `50% / {x}</p>`) can still look like a regex start; it is rejected
+     unless the line also holds a later `/` that is followed by one of the allowed characters. The human diff and the demo shop's tests remain the net.
+2. Rollback of an orphan `apply_started` (`src/executor/rollback.ts`, `src/land.ts`):
+   - New `checkRollbackState` is the one drift check, used both before the prompt and again inside `executeRollback`.
+   - `runRollback` now reads the live flag state and prints "current now" BEFORE the approval prompt (a failed read stops a real rollback; a dry run just notes it).
+   - Finished apply: unchanged rule (current must equal the recorded after-state), but the refusal now happens before the prompt.
+   - Orphan (no `apply_done`, so no after-state): if the flag already equals the before-state it refuses (nothing to restore, no prompt); otherwise it prints a
+     WARNING (cannot tell the failed apply from a hand edit) and, after the typed hash prefix, asks the human to type the flag name. `executeRollback` refuses
+     an unverified orphan unless `acceptUnverified` is set (only `runRollback` sets it, after that typed confirmation). The journal `rollback_started` entry gets
+     `unverifiedAccepted: true`.
+3. Skipped: warn when `apply` and the plan disagree on the repo path. The plan has no repo path field (`LandPlan.code` holds base branch, losing keys, props only),
+   so there is nothing to compare. Adding one means a plan schema change (hash input), so it was left for a decision. File hashes still bind the edits.
+
+Tests: 219 passed (was 201 when the session started; the 193 noted above predates later test files): +18. `test/codemod.test.ts` has 11 new tests (regex with braces, `/` in a class, division `a / b / c`, regex after `return`
+and `(`, after comments, templates and JSX text, `endsInReturn`, three end-to-end codemod runs); `test/land.test.ts` has 7 new tests for the orphan rollback
+(display before prompt, typed flag name, wrong confirmation, executeRollback gate, nothing to restore, dry run, drift and read failure before the prompt).
+`pnpm typecheck` and `pnpm build` green.
+
+Still open: CLI `apply` takes the repo path from the current `.env`, not the plan (needs a plan field first); `--ttl` has no upper cap; the plan hash is
+integrity, not a MAC; the live code stage against GitHub, time saved measurement, architecture diagram and the demo video (see the Docs section).
+
+### Review
+
+Reviewer pass over the night changes (`src/repo/edits.ts`, `src/executor/rollback.ts`, `src/land.ts` and their tests), with throwaway probes of `matchClose`/`endsInReturn`.
+
+Fixed (each with a regression test):
+1. Medium, rollback TOCTOU on an orphan: the typed flag-name confirmation was a plain boolean, so if the flag was edited again between the prompt and the
+   write, `executeRollback` (which does re-read) still saw "unverified + accepted" and overwrote a state the human never saw. `acceptUnverified` is now the
+   exact `FlagState` shown before the prompt; `executeRollback` refuses with "changed again after you confirmed" when the live state differs.
+2. Low, dry run: `resolveKey` ran outside the try, so `rollback --dry-run` with no key in `.env` crashed instead of noting it (it did not need a key before
+   tonight). The failed-read note also printed the raw error text; it now goes through `redactKey` (live CLI errors were already masked by `maskOutput`).
+3. Low, scanner: the "quote glued to a word is plain text" rule also hit keywords, so `return'}'`, `case'}':`, `typeof'{'`, `from'x'` lost their string
+   and the brace inside counted. A quote after `return`, `case`, `from`, `import` and the other regex keywords opens a string again.
+4. Low, scanner: a regex followed by a comment (`const r = /}/ // note`, no semicolon) failed the follower check and its brace counted. `//` and `/*` are
+   now allowed followers.
+
+Checked and fine: `x='a'`, `f('a')`, `className='x'`, `/x/.test(s)`, `[/a/, /b/]`, `/a/` at end of line (LF and CRLF), `/a/ )`, `.replace(/x/g, '')`,
+nested `${ }` with strings, regexes and templates inside, `{a}/{b}` and `</>` in JSX, `a++ / 2`, `obj.return / 2`. Rollback: every write path still goes
+through `approve` (typed hash prefix) and `executeRollback` re-reads and re-checks drift; fixtures mode refuses before any prompt; orphans need the typed flag name.
+
+Still open (heuristic limits, not fixed, no realistic hit in the demo shop): a regex after `)` (`if (x) /}/.test(s)`) is read as a division; a regex
+followed by `+` or another operator outside the follower list is rejected; `lineCommentStart` does not skip regex literals, so a `//` inside a regex
+(`/\/\//`) earlier on a line can make a later division look like a regex start; `http://` in JSX text is still read as a line comment (older behaviour).
+A wrong brace match does not always surface as a `CodemodError`; the human diff and the shop's tests stay the net.
+
+Tests: 219 at review start, 222 after (+1 codemod, +2 land; the `executeRollback` gate test now also covers a stale acceptance).
+`pnpm typecheck` green.
